@@ -7,7 +7,15 @@ import { HoldButton } from "./HoldButton";
 import { RiskBadge, Stepper } from "./Stepper";
 import { TrajectoryChart } from "./TrajectoryChart";
 
-export default function Remote() {
+export default function Remote({
+  plantId,
+  plantName,
+  onReceiptCommitted,
+}: {
+  plantId?: string;
+  plantName?: string;
+  onReceiptCommitted?: (receipt: Receipt) => void;
+} = {}) {
   const [be, setBe] = useState<Backend | null>(null);
   const [tags, setTags] = useState<TagSpec[]>([]);
   const [st, setSt] = useState<Status | null>(null);
@@ -33,6 +41,22 @@ export default function Remote() {
     return () => { clearTimeout(first); clearInterval(i); };
   }, [be, refresh]);
 
+  const persistReceipt = useCallback(async (receipt?: Receipt) => {
+    if (!receipt) return;
+    if (plantId) {
+      try {
+        await fetch("/api/audit", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ ...receipt, plantId }),
+        });
+      } catch {
+        // non-blocking cloud audit sync
+      }
+    }
+    onReceiptCommitted?.(receipt);
+  }, [plantId, onReceiptCommitted]);
+
   const spec = tags.find((t) => t.name === sel);
   const writable = tags.filter((t) => t.writable);
   const block = writeBlockReason(st);
@@ -51,16 +75,24 @@ export default function Remote() {
     try {
       const r: CommitRes = await be.commit({ operator, preview_id: pv.preview_id, idempotency_key: key, expected_state_version: pv.state_version, hold_ms: heldMs });
       if (r.status === "PENDING_APPROVAL") { setPending({ id: r.approval_id!, expires: r.expires_at! }); setMsg({ kind: "info", text: "R3: waiting for a second operator (120 s)" }); }
-      else setMsg({ kind: r.verified ? "ok" : "err", text: `${r.status}${r.duplicate ? " (duplicate - applied once)" : ""} · read-back ${r.readback} · receipt #${r.receipt?.seq}` });
+      else {
+        setMsg({ kind: r.verified ? "ok" : "err", text: `${r.status}${r.duplicate ? " (duplicate - applied once)" : ""} · read-back ${r.readback} · receipt #${r.receipt?.seq}` });
+        await persistReceipt(r.receipt);
+      }
       setPv(null); setSteps(0);
     } catch (e) { err(e); }
     refresh();
-  }, [be, pv, operator, refresh]);
+  }, [be, pv, operator, refresh, persistReceipt]);
   const onApprove = useCallback(async (heldMs: number) => {
     if (!be || !pending) return;
-    try { const r = await be.approve(pending.id, operator, heldMs); setMsg({ kind: "ok", text: `R3 ${r.status} · approved by ${operator}` }); setPending(null); } catch (e) { err(e); }
+    try {
+      const r = await be.approve(pending.id, operator, heldMs);
+      setMsg({ kind: "ok", text: `R3 ${r.status} · approved by ${operator}` });
+      await persistReceipt(r.receipt);
+      setPending(null);
+    } catch (e) { err(e); }
     refresh();
-  }, [be, pending, operator, refresh]);
+  }, [be, pending, operator, refresh, persistReceipt]);
   async function chaos(a: ChaosAction, group?: string) { if (!be) return; try { await be.chaos(a, group); setMsg({ kind: "info", text: `chaos: ${a}` }); } catch (e) { err(e); } refresh(); }
   async function replayDuplicate() {
     if (!be || !lastKey.current) return setMsg({ kind: "info", text: "Commit something first" });
@@ -72,7 +104,10 @@ export default function Remote() {
   return (
     <main className={`mx-auto p-3 ${console_ ? "max-w-5xl" : "max-w-[400px]"}`}>
       <header className="mb-2 flex items-center justify-between">
-        <div><h1 className="text-lg font-bold">Holdfast</h1><p className="text-[10px] text-slate-400">See the next 15 minutes before you change anything. Then prove what happened.</p></div>
+        <div>
+          <h1 className="text-lg font-bold">{plantName || "Holdfast"}</h1>
+          <p className="text-[10px] text-slate-400">See the next 15 minutes before you change anything. Then prove what happened.</p>
+        </div>
         <button className="rounded bg-slate-800 px-2 py-1 text-[10px]" onClick={() => setConsole((c) => !c)}>{console_ ? "Handheld" : "Console"}</button>
       </header>
       <section aria-label="plant status" className="sticky top-0 z-10 mb-2 grid grid-cols-4 gap-1 rounded-xl bg-slate-900/95 p-2 text-center text-[10px]">
